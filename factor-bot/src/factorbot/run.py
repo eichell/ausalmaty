@@ -32,7 +32,12 @@ from factorbot.data.panel import load_price_panel
 from factorbot.data.periods import PERIODS, open_period, period_path
 from factorbot.factors.composite import CompositeRules, combine
 from factorbot.factors.momentum import momentum
-from factorbot.factors.value import ValueRules, compute_yields, value_score
+from factorbot.factors.value import (
+    ValueRules,
+    assert_sector_known,
+    compute_yields,
+    value_score,
+)
 from factorbot.normalize import normalize_within_sector
 from factorbot.portfolio import PortfolioRules
 from factorbot.regime import RegimeRules, build_regime_filter
@@ -62,6 +67,13 @@ def _momentum_z(cfg):
 def _value_z(cfg, conn):
     """z-оценка value. Фундаментал читается на каждой дате заново (ТЗ 4.8)."""
     rules = ValueRules.from_config(cfg.factors, cfg.universe)
+    # Один раз за прогон, до первого расчёта: имя сектора из конфига обязано
+    # существовать в справочнике. Иначе исключение по ТЗ 5 не сработает, и
+    # прогон этого не покажет — ровно так и было до декабря 2026.
+    assert_sector_known(
+        rules.excluded_sector,
+        conn.execute("SELECT DISTINCT sector FROM securities").df()["sector"],
+    )
 
     def z(panel, as_of, universe):
         yields = compute_yields(conn, panel, as_of, list(universe.index))

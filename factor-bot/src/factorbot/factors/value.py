@@ -22,7 +22,9 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import duckdb
@@ -44,6 +46,52 @@ COMPONENTS: tuple[str, ...] = (
 MAX_STALE_DAYS = 5
 
 
+class UnknownSectorError(ValueError):
+    """Сектор, заданный в конфиге, не встречается в справочнике бумаг."""
+
+
+def assert_sector_known(sector: str, vocabulary: Iterable[object]) -> None:
+    """Проверяет, что исключаемый сектор вообще существует в данных.
+
+    Без этой проверки опечатка в конфиге не ломает ничего видимого: условие
+    «сектор не равен исключаемому» просто всегда истинно, правило молча
+    перестаёт работать, а бэктест считает другую стратегию и выглядит
+    исправным.
+
+    Так и было. В конфиге стояло «Financials», Sharadar отдаёт
+    «Financial Services», и требование ТЗ 5 не исполнялось ни в одном прогоне —
+    ни на выборке разработки, ни на валидации. Обнаружилось это не тестом, а
+    случайным чтением кода: тест на исключение существовал, но подставлял
+    синтетическое «Financials», которого в реальных данных нет, и проходил.
+
+    Сравнение здесь обязано совпадать с тем, которое делает `value_score`:
+    проверка снисходительнее фильтра пропустила бы имя, которое потом не
+    сработает.
+
+    Raises:
+        UnknownSectorError: если имени нет в справочнике.
+    """
+    wanted = str(sector).strip().lower()
+    # Сопоставление нормализованное, а показываем исходное написание: имя из
+    # сообщения человек копирует в конфиг, и оно обязано совпадать дословно.
+    known = {
+        str(name).strip().lower(): str(name).strip()
+        for name in vocabulary
+        if name is not None and pd.notna(name)
+    }
+    if wanted in known:
+        return
+
+    close = difflib.get_close_matches(wanted, sorted(known), n=3, cutoff=0.5)
+    hint = [known[key] for key in close]
+    raise UnknownSectorError(
+        f"Сектор {sector!r} из конфига не встречается в справочнике, поэтому "
+        f"исключить его из value невозможно и требование ТЗ 5 не выполнится. "
+        + (f"Возможно, имелось в виду: {hint}. " if hint else "")
+        + f"Известные секторы: {sorted(known.values())}."
+    )
+
+
 @dataclass(frozen=True)
 class ValueRules:
     """Параметры ТЗ 6.2–6.3."""
@@ -54,7 +102,7 @@ class ValueRules:
     min_components: int = 2
     #: Финансовый сектор исключается из value: Debt/Equity и балансовые метрики
     #: там несопоставимы с остальными секторами (ТЗ 5). Для momentum остаётся.
-    excluded_sector: str = "Financials"
+    excluded_sector: str = "Financial Services"
 
     @classmethod
     def from_config(cls, factors_cfg, universe_cfg) -> ValueRules:
@@ -151,7 +199,7 @@ def value_score(
         return pd.Series(dtype="float64", name="value_score")
 
     sector = sectors.reindex(yields.index).astype("string").fillna("Unknown")
-    keep = sector.str.lower() != rules.excluded_sector.lower()
+    keep = sector.str.strip().str.lower() != rules.excluded_sector.strip().lower()
 
     frame = yields.loc[keep, list(rules.components)]
     if frame.empty:

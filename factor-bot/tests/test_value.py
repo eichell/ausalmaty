@@ -13,7 +13,9 @@ from helpers import make_panel, trading_days
 from factorbot.data import pit
 from factorbot.factors.value import (
     COMPONENTS,
+    UnknownSectorError,
     ValueRules,
+    assert_sector_known,
     compute_yields,
     market_cap,
     value_score,
@@ -229,13 +231,67 @@ def test_a_thin_company_is_excluded_not_scored_low():
 
 
 def test_financial_sector_is_excluded_from_value():
-    """ТЗ 5: балансовые метрики финансов несопоставимы с остальными секторами."""
+    """ТЗ 5: балансовые метрики финансов несопоставимы с остальными секторами.
+
+    Имя сектора берётся из самих правил, а не вписывается в тест руками. Раньше
+    здесь стояло синтетическое «Financials», которого в данных не существует:
+    тест проходил, а правило в рабочем прогоне не срабатывало никогда.
+    """
     data = {p: {"earnings_yield": 0.01 * p, "sales_yield": 0.02 * p,
                 "book_to_market": 0.3, "fcf_yield": 0.05} for p in range(1, 12)}
     sectors = SECTORS.copy()
-    sectors.loc[5] = "Financials"
+    sectors.loc[5] = ValueRules().excluded_sector
     scores = value_score(_yields_frame(data), sectors)
     assert 5 not in scores.index
+
+
+def test_excluded_sector_matches_even_with_padding_and_case():
+    """Фильтр не должен ломаться от регистра и лишних пробелов в справочнике."""
+    data = {p: {"earnings_yield": 0.01 * p, "sales_yield": 0.02 * p,
+                "book_to_market": 0.3, "fcf_yield": 0.05} for p in range(1, 12)}
+    sectors = SECTORS.copy()
+    sectors.loc[5] = f"  {ValueRules().excluded_sector.upper()} "
+    scores = value_score(_yields_frame(data), sectors)
+    assert 5 not in scores.index
+
+
+#: Секторы, которые реально отдаёт Sharadar (срез справочника на декабрь 2026).
+#: Константа нужна одному тесту ниже — тому, который обязан был поймать ошибку
+#: с «Financials» и не поймал, потому что его не существовало.
+SHARADAR_SECTORS = (
+    "Basic Materials", "Communication Services", "Consumer Cyclical",
+    "Consumer Defensive", "Energy", "Financial Services", "Healthcare",
+    "Industrials", "Real Estate", "Technology", "Utilities",
+)
+
+
+def test_configured_excluded_sector_exists_in_provider_vocabulary():
+    """Имя сектора из конфига обязано встречаться в справочнике поставщика.
+
+    Это и есть тест, которого не хватало. Исключение, настроенное на
+    несуществующее имя, не падает и ничего не исключает: требование ТЗ 5
+    молча не выполняется, а все результаты считаются по другой стратегии.
+    """
+    from pathlib import Path
+
+    from factorbot.config import load_config
+
+    cfg = load_config(Path(__file__).resolve().parents[1] / "config" / "strategy.yaml")
+    rules = ValueRules.from_config(cfg.factors, cfg.universe)
+    assert_sector_known(rules.excluded_sector, SHARADAR_SECTORS)
+
+
+def test_unknown_excluded_sector_raises_instead_of_silently_doing_nothing():
+    """Опечатка в конфиге обязана падать, а не отключать правило молча."""
+    with pytest.raises(UnknownSectorError) as err:
+        assert_sector_known("Financials", SHARADAR_SECTORS)
+    # В сообщении должна быть подсказка: иначе придётся гадать, что не так.
+    assert "Financial Services" in str(err.value)
+
+
+def test_sector_vocabulary_ignores_missing_values():
+    """Пустые секторы в справочнике не должны мешать проверке."""
+    assert_sector_known("Energy", ["Energy", None, float("nan"), "Technology"])
 
 
 def test_components_are_averaged_as_z_scores_not_as_raw_yields():
@@ -321,4 +377,4 @@ def test_rules_come_from_the_config_not_from_the_code():
 
     assert rules.components == COMPONENTS
     assert rules.min_components == 2              # ТЗ 6.3: нужно два из четырёх
-    assert rules.excluded_sector == "Financials"  # ТЗ 5
+    assert rules.excluded_sector == "Financial Services"  # ТЗ 5
