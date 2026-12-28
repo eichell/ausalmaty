@@ -1,0 +1,7 @@
+anthropic>=2.25,<3
+alpaca-py>=0.45,<0.50
+pydantic>=2.10,<3
+filelock>=3.16
+requests>=2.32
+python-dotenv>=1.0
+tzdata
