@@ -102,6 +102,7 @@ def plan_rebalance(
     cash: float,
     *,
     as_of: pd.Timestamp | None = None,
+    exclude: set[str] | None = None,
 ) -> RebalancePlan:
     """Считает состав портфеля и сделки на дату сигнала.
 
@@ -109,6 +110,11 @@ def plan_rebalance(
         held: что уже куплено, тикер → количество бумаг.
         cash: свободные деньги.
         as_of: дата сигнала. По умолчанию последний конец месяца в данных.
+        exclude: тикеры, недоступные к покупке у брокера (ТЗ 4.6). Убираются
+            из вселенной ДО отбора, а не вычёркиваются из готового портфеля:
+            иначе место осталось бы пустым, а лимит по секторам посчитался бы
+            по составу, которого не будет. Уже купленные бумаги из этого
+            списка продаются как обычно — запрет касается покупки.
 
     Returns:
         План: состав, сделки, нарушения лимитов.
@@ -143,7 +149,8 @@ def plan_rebalance(
         table = _risk_off_table(rules, by_symbol, price, known, held_value + cash)
     else:
         table = _risk_on_table(cfg, conn, panel, securities, as_of, tickers,
-                               by_symbol, price, known, held_value + cash)
+                               by_symbol, price, known, held_value + cash,
+                               exclude=exclude or set())
 
     return RebalancePlan(
         as_of=as_of, risk_off=risk_off, benchmark=level, sma=sma,
@@ -175,9 +182,16 @@ def _risk_off_table(rules, by_symbol, price, held, total) -> pd.DataFrame:
 
 
 def _risk_on_table(cfg, conn, panel, securities, as_of, tickers, by_symbol,
-                   price, held, total) -> pd.DataFrame:
+                   price, held, total, *, exclude=frozenset()) -> pd.DataFrame:
     universe = build_universe(panel, securities, as_of,
                               UniverseRules.from_config(cfg.universe))
+    if exclude:
+        banned = {str(s).upper() for s in exclude}
+        drop = [p for p in universe.index if str(tickers[p]).upper() in banned]
+        if drop:
+            log.warning("Исключены из отбора как неторгуемые (ТЗ 4.6): %s",
+                        sorted(str(tickers[p]) for p in drop))
+            universe = universe.drop(index=drop)
     score = R.composite(cfg, conn)(panel, as_of, universe).dropna()
     held_ids = pd.Index([by_symbol[t.upper()] for t in held])
     selected = select_portfolio(score, universe["sector"],
@@ -316,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default="config/strategy.yaml")
     parser.add_argument("--as-of", type=pd.Timestamp,
                         help="дата сигнала; по умолчанию последний конец месяца")
+    parser.add_argument("--exclude", default="",
+                        help="тикеры через запятую, недоступные к покупке "
+                             "у брокера: убираются из отбора (ТЗ 4.6)")
     parser.add_argument("--out", help="куда записать таблицу плана в CSV")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -333,7 +350,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     conn = pit.connect(args.db, read_only=True)
     try:
-        plan = plan_rebalance(cfg, conn, held, args.cash, as_of=args.as_of)
+        excluded = {s.strip().upper() for s in args.exclude.split(",") if s.strip()}
+        plan = plan_rebalance(cfg, conn, held, args.cash, as_of=args.as_of,
+                              exclude=excluded)
         print(render(plan, cfg))
         if args.out:
             plan.table.to_csv(args.out, index=False)

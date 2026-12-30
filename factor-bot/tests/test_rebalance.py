@@ -241,3 +241,43 @@ def test_turnover_counts_both_sides(risk_on_db, cfg):
     bought = float((plan.buys["сделка"] * plan.buys["цена"]).sum())
     assert plan.turnover == pytest.approx(bought)
     assert plan.leftover == pytest.approx(plan.cash - bought)
+
+
+def test_untradable_names_are_removed_before_selection(risk_on_db, cfg):
+    """ТЗ 4.6: неторгуемая бумага выбывает из вселенной, а не из готового списка.
+
+    Разница существенная. Вычеркнуть её из готового портфеля значило бы оставить
+    место пустым и посчитать лимит по секторам по составу, которого не будет.
+    Так брокер отменил заявку по HZO 1 декабря, и портфель уехал в маржу.
+    """
+    plain = _plan(risk_on_db, cfg, {}, 100_000.0)
+    chosen = list(plain.table.loc[plain.table["цель"] > 0, "тикер"])
+    banned = chosen[0]
+
+    conn = duckdb.connect(str(risk_on_db), read_only=True)
+    try:
+        after = plan_rebalance(cfg, conn, {}, 100_000.0, as_of=AS_OF,
+                               exclude={banned})
+    finally:
+        conn.close()
+
+    live = after.table[after.table["цель"] > 0]
+    assert banned not in set(live["тикер"]), "запрещённая бумага попала в портфель"
+    assert len(live) == cfg.portfolio.top_n, "место должна занять следующая по баллу"
+
+
+def test_excluded_name_already_held_is_still_sold(risk_on_db, cfg):
+    """Запрет касается покупки. Уже купленную бумагу надо продать как обычно."""
+    plain = _plan(risk_on_db, cfg, {}, 100_000.0)
+    banned = list(plain.table.loc[plain.table["цель"] > 0, "тикер"])[0]
+
+    conn = duckdb.connect(str(risk_on_db), read_only=True)
+    try:
+        after = plan_rebalance(cfg, conn, {banned: 100.0}, 100_000.0,
+                               as_of=AS_OF, exclude={banned})
+    finally:
+        conn.close()
+
+    row = after.table.loc[after.table["тикер"] == banned].iloc[0]
+    assert row["цель"] == 0
+    assert row["сделка"] == -100.0
